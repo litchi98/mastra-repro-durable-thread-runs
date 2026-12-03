@@ -295,3 +295,25 @@ Which processes subscribe changes the outcome (1.84.0, one run each):
 ### Expected
 
 A message acknowledged as `deliver` into a parked run reaches that run's next segment, whichever process answers the run, as it does when the owner answers. At the least it is answered by a later turn, not dropped.
+
+## 8. `online-suspend-abort.ts`: a live subscriber misses the final status of a run aborted while parked, when its status read comes after the abort
+
+Run with `npm run use:1.87` first (`@mastra/core@1.87.0`, `@mastra/server@1.87.0`, `@mastra/memory@1.42.0`, `@mastra/libsql@1.33.0`). In-process default PubSub, no Redis.
+
+`subscribeToThread({ withRunStatus: true })` stays open the whole time. `sendMessage` → `ask_user` suspends (`call-ask-1`) → `POST /agents/:agentId/runs/:runId/abort` (`ABORT_AGENT_RUN_ROUTE`). The script wraps `loadWorkflowRunStatus` for the `agentic-loop` workflow name so the subscriber's read on `run-suspended` happens after the abort has stored `canceled` (`DELAY_MS`, default 1500). With several instances the same happens when the subscribing instance is slower than the one that aborts.
+
+```
+$ DELAY_MS=0 npm run repro:online-suspend-abort
+  live subscriber: ["start","step-start","tool-call-suspended(call-ask-1)","abort","thread-run-status:suspended","thread-run-status:aborted"]
+$ npm run repro:online-suspend-abort
+@mastra/core 1.87.0, subscriber status read delayed by 1500 ms
+POST /agents/agent/runs/:runId/abort -> {"aborted":true}
+  stored status: canceled, slow reads: 1
+  live subscriber: ["start","step-start","tool-call-suspended(call-ask-1)","abort"]
+```
+
+Same in 3 of 3 runs (Node 24.20.0).
+
+### Expected
+
+The live subscriber gets `thread-run-status: aborted` for that run, whatever it read on `run-suspended`. A stored `canceled` means the run ended, not that its suspension was answered.
