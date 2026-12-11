@@ -379,3 +379,24 @@ Case A: same in 7 of 7 runs; control: same in 5 of 5 (Node 24.20.0, Redis 8.12).
 ### Expected
 
 When the segment another process registered for a run parked here parks again, this process stops treating the run as its own parked run, as it already does when that segment completes or fails. Its open subscriptions show the new suspension, an abort sent through it reaches the process that holds the run, and the next message wakes a new run.
+
+---
+
+## 10. `durable-stop-with-tool-calls.mjs`: `DurableAgent` ends the run when a step reports `finishReason: 'stop'` with tool calls
+
+No Redis, no network. A stub `LanguageModelV4` returns one tool call with `finishReason: 'stop'`, then a text answer. The same agent runs as `Agent` and as `DurableAgent`.
+
+```bash
+npm run use:1.89 && npm run repro:durable-stop-with-tool-calls
+```
+
+### Actual output (1.89.0)
+
+```
+Agent       : model calls=2, text="It is 10:42 in Paris."
+DurableAgent: model calls=1, text=""
+```
+
+### Expected
+
+Both print `model calls=2` and the answer: `DurableAgent` runs the tool, then calls the model again with the result, as `Agent` does.
