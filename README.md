@@ -1,16 +1,16 @@
-# Repro: DurableAgent thread runs (total timeout, recovery suspension, aborted-run replay, wake crash window, pending-message replay, cross-process resume) and redis-streams unsubscribe
+# Repro: DurableAgent thread runs (total timeout, recovery suspension, aborted-run replay, wake crash window, pending-message replay, cross-process resume, cross-process resume that parks again) and redis-streams unsubscribe
 
 Minimal reproductions for Mastra bug reports about `DurableAgent` runs started through the thread API (`sendMessage` / `queueMessage` / `sendStreamResume` / `subscribeToThread`), and one about `@mastra/redis-streams`. Each report has its own script.
 
 - No API keys, no network: the model is a `MockLanguageModelV2` from `ai/test`.
 - Storage: libsql (in-memory, or a file under `.tmp/`).
-- PubSub: the in-process default for `total-timeout.ts`, `recovery-suspend.ts` and `wake-crash-window.ts`. `aborted-parked-replay.ts`, `redis-unsubscribe.ts`, `pending-presentation-replay.ts` and `cross-process-resume-delivered.ts` need a local Redis (`REDIS_URL`, default `redis://127.0.0.1:6379`):
+- PubSub: the in-process default for `total-timeout.ts`, `recovery-suspend.ts` and `wake-crash-window.ts`. `aborted-parked-replay.ts`, `redis-unsubscribe.ts`, `pending-presentation-replay.ts`, `cross-process-resume-delivered.ts` and `cross-process-resume-suspends-again.ts` need a local Redis (`REDIS_URL`, default `redis://127.0.0.1:6379`):
 
   ```bash
   docker run --rm -p 6379:6379 redis:7-alpine
   ```
 
-- Versions: `@mastra/core@1.83.0`, `@mastra/server@1.83.0`, `@mastra/memory@1.41.1`, `@mastra/libsql@1.30.0`, `@mastra/redis-streams@0.8.1`. Scripts 1–4: same results with `@mastra/core@1.84.0-alpha.4` / `@mastra/redis-streams@0.9.0-alpha.2` (`npm run use:alpha`). Scripts 5–6: same results with `@mastra/core@1.85.0-alpha.2`, `@mastra/server@1.85.0-alpha.2`, `@mastra/libsql@1.31.0`, `@mastra/memory@1.41.2`, `@mastra/redis-streams@0.9.0` (`npm run use:next`). Script 7 was run on 1.84.0 (`npm run use:1.84`), 1.85.0-alpha.2 (`npm run use:next`) and 1.83.0; see its section.
+- Versions: `@mastra/core@1.83.0`, `@mastra/server@1.83.0`, `@mastra/memory@1.41.1`, `@mastra/libsql@1.30.0`, `@mastra/redis-streams@0.8.1`. Scripts 1–4: same results with `@mastra/core@1.84.0-alpha.4` / `@mastra/redis-streams@0.9.0-alpha.2` (`npm run use:alpha`). Scripts 5–6: same results with `@mastra/core@1.85.0-alpha.2`, `@mastra/server@1.85.0-alpha.2`, `@mastra/libsql@1.31.0`, `@mastra/memory@1.41.2`, `@mastra/redis-streams@0.9.0` (`npm run use:next`). Script 7 was run on 1.84.0 (`npm run use:1.84`), 1.85.0-alpha.2 (`npm run use:next`) and 1.83.0; see its section. Script 9 needs `npm run use:1.89` first.
 
 Environment: Node 26.13.0, npm 11.20.0, macOS 27 (arm64), Redis 7.4. Runtime only: no `mastra build` / `mastra dev` involved.
 
@@ -23,6 +23,7 @@ npm run repro:redis-unsubscribe      # 4 (Redis)
 npm run repro:wake-crash-window      # 5
 npm run repro:pending-presentation-replay  # 6 (Redis)
 npm run repro:cross-process-resume-delivered  # 7 (Redis)
+npm run use:1.89 && npm run repro:cross-process-resume-suspends-again  # 9 (Redis)
 ```
 
 `shared.ts` holds the mock model, the tools (`ask_user` suspends until it gets resume data, `lookup` returns right away), the agent factory and a `subscribeToThread({ withRunStatus: true })` logger.
@@ -317,3 +318,64 @@ Same in 3 of 3 runs (Node 24.20.0).
 ### Expected
 
 The live subscriber gets `thread-run-status: aborted` for that run, whatever it read on `run-suspended`. A stored `canceled` means the run ended, not that its suspension was answered.
+
+---
+
+## 9. `cross-process-resume-suspends-again.ts`: after another process resumes a parked run and the run parks again there, the original process keeps a stale parked record
+
+Run with `npm run use:1.89` first (`@mastra/core@1.89.0`, `@mastra/server@1.89.0`, `@mastra/memory@1.44.0`, `@mastra/libsql@1.34.0`, `@mastra/redis-streams@0.10.0`). Needs Redis.
+
+Two processes, A (the script) and B (a child), share a libsql file and a `RedisStreamsPubSub`. Both have `subscribeToThread({ withRunStatus: true })` open on the thread.
+
+1. A: `sendMessage('chain')` wakes a run. The model calls `ask_user` (`call-ask-1`), which suspends. The run is parked in A.
+2. **Case A**: B answers it with `sendStreamResume()`. **Case B (control)**: A answers it.
+3. The resumed segment calls `ask_user` again (`call-ask-2`), so the run parks again, in the process that resumed it.
+4. Check which suspensions each subscription got.
+5. Abort the run through A with the run abort route handler (`POST /agents/:agentId/runs/:runId/abort`), then send the next message from B and wait for its answer (`SETTLE_MS`, default 20 s).
+
+`ABORT_IN=B` sends the abort through B instead; `ONLY_CASE_A=1` skips the control.
+
+### Actual output (1.89.0)
+
+```
+Case A: the run parks in A, B answers, the resumed segment parks again in B
+  [A] sendMessage('chain') -> wake
+  parked in A on: call-ask-1
+  [B] sendStreamResume(call-ask-1) -> {"accepted":true}
+  parked again on: call-ask-2
+  (1) suspensions seen by A's subscription: ["tool-call-suspended(call-ask-1)"]
+      suspensions seen by B's subscription: ["tool-call-suspended(call-ask-1)","tool-call-suspended(call-ask-2)"]
+      a new subscribeToThread() on A replays call-ask-2: yes
+  [A] POST /agents/agent/runs/:runId/abort -> {"aborted":true}
+      run statuses seen by A: ["thread-run-status:suspended"]
+      run statuses seen by B: ["thread-run-status:suspended","thread-run-status:suspended"]
+      listSuspendedRuns() in A: [], in B: []
+  (2) [B] sendMessage('next message') -> deliver (the aborted run)
+      answered: no, not within 20 s
+      stored messages: ["signal: chain","assistant: "]
+
+Case B (control): the run parks in A, A answers, the resumed segment parks again in A
+  [A] sendMessage('chain') -> wake
+  parked in A on: call-ask-1
+  [A] sendStreamResume(call-ask-1) -> {"accepted":true}
+  parked again on: call-ask-2
+  (1) suspensions seen by A's subscription: ["tool-call-suspended(call-ask-1)","tool-call-suspended(call-ask-2)"]
+      suspensions seen by B's subscription: ["tool-call-suspended(call-ask-1)","tool-call-suspended(call-ask-2)"]
+      a new subscribeToThread() on A replays call-ask-2: yes
+  [A] POST /agents/agent/runs/:runId/abort -> {"aborted":true}
+      run statuses seen by A: ["thread-run-status:suspended","thread-run-status:aborted"]
+      run statuses seen by B: ["thread-run-status:suspended","thread-run-status:aborted"]
+      listSuspendedRuns() in A: [], in B: []
+  (2) [B] sendMessage('next message') -> wake (a new run)
+      answered: yes, after 0.1 s
+      stored messages: ["signal: chain","assistant: ","signal: next message","assistant: Reply to: next message"]
+```
+
+Case A: same in 7 of 7 runs; control: same in 5 of 5 (Node 24.20.0, Redis 8.12). With `SETTLE_MS=180000`, case A's next message was still not answered after 180 s. With `ABORT_IN=B` in case A, both subscriptions get `aborted` and B's next message wakes a new run that is answered.
+
+- (1) A's open subscription never gets the second suspension. A new subscription on A does.
+- (2) The abort through A returns `{"aborted":true}` and the run is no longer listed as suspended, but neither subscription gets `aborted`, and B keeps routing the thread's input into the aborted run.
+
+### Expected
+
+When the segment another process registered for a run parked here parks again, this process stops treating the run as its own parked run, as it already does when that segment completes or fails. Its open subscriptions show the new suspension, an abort sent through it reaches the process that holds the run, and the next message wakes a new run.
